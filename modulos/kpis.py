@@ -615,16 +615,23 @@ def render(supabase):
         st.subheader("Mejores clientes y cumpleaños")
         st.caption("Los mejores clientes se calculan sobre el periodo seleccionado.")
 
-        # Reutilizamos las órdenes del periodo (ya filtradas por fecha)
+        # Reutilizamos las órdenes del periodo (ya filtradas por fecha) como fuente
+        # de verdad de compras: Órdenes de Trabajo (tabla `ordenes`).
+        # Se excluyen órdenes anuladas/canceladas (estado canónico: "ANULADO").
         ordenes_cli = [
             o for o in ordenes_rango
-            if str(o.get("estado") or "").upper() != "ANULADO"
+            if str(o.get("estado") or "").upper().strip()
+            not in ("ANULADO", "CANCELADO", "CANCELADA")
         ]
 
         df_ordenes_cli = pd.DataFrame(ordenes_cli) if ordenes_cli else pd.DataFrame()
         if not df_ordenes_cli.empty:
             df_ordenes_cli = df_ordenes_cli[
-                df_ordenes_cli["estado"].astype(str).str.upper() != "ANULADO"
+                ~df_ordenes_cli["estado"]
+                .astype(str)
+                .str.upper()
+                .str.strip()
+                .isin(["ANULADO", "CANCELADO", "CANCELADA"])
             ]
             df_ordenes_cli["total_estimado"] = pd.to_numeric(
                 df_ordenes_cli["total_estimado"], errors="coerce"
@@ -633,7 +640,10 @@ def render(supabase):
                 df_ordenes_cli["cliente_id"], errors="coerce"
             )
 
-            # Mejores clientes
+            # --- Agregación por cliente sobre las Órdenes de Trabajo del periodo ---
+            # Se descartan órdenes sin comprador real registrado (evita "Consumidor Final").
+            df_ordenes_cli = df_ordenes_cli[df_ordenes_cli["cliente_id_num"].notna()].copy()
+
             ids_cli = [int(c) for c in df_ordenes_cli["cliente_id_num"].dropna().unique()]
             mapa_cli = _nombres_clientes(supabase, ids_cli)
             df_ordenes_cli["cliente"] = df_ordenes_cli["cliente_id_num"].map(
@@ -641,22 +651,119 @@ def render(supabase):
                 if not pd.isna(x)
                 else "Consumidor Final"
             )
-            top_clientes = (
-                df_ordenes_cli.groupby("cliente")["total_estimado"]
-                .sum()
-                .sort_values(ascending=False)
-                .head(10)
+
+            # Nº de órdenes y monto total comprado (total_estimado) por cliente
+            df_clientes = (
+                df_ordenes_cli.groupby("cliente_id_num")
+                .agg(
+                    n_ordenes=("id", "count"),
+                    monto_total=("total_estimado", "sum"),
+                )
+                .reset_index()
             )
+            df_clientes["cliente"] = df_clientes["cliente_id_num"].map(
+                lambda x: mapa_cli.get(int(x), "Consumidor Final")
+                if not pd.isna(x)
+                else "Consumidor Final"
+            )
+            df_clientes["monto_total"] = pd.to_numeric(
+                df_clientes["monto_total"], errors="coerce"
+            ).fillna(0.0)
+            df_clientes["ticket_promedio"] = (
+                df_clientes["monto_total"] / df_clientes["n_ordenes"].replace(0, 1)
+            )
+
+            # --- Controles dinámicos (Top N, criterio y exclusiones) ---
+            top_n = st.number_input(
+                "Tamaño del Top N",
+                min_value=5,
+                max_value=50,
+                value=15,
+                step=1,
+                key="top_n_clientes",
+            )
+            criterio = st.selectbox(
+                "Criterio de ordenamiento",
+                ["Monto comprado ($)", "Fidelidad (N° de órdenes)"],
+                index=0,
+                key="criterio_top_clientes",
+            )
+            clientes_periodo = sorted(
+                {
+                    str(c)
+                    for c in df_clientes["cliente"].dropna().unique()
+                    if str(c).strip()
+                }
+            )
+            excluidos = st.multiselect(
+                "Excluir clientes",
+                options=clientes_periodo,
+                default=[],
+                placeholder="Ocultar clientes del ranking...",
+                key="excluidos_clientes",
+            )
+
+            # Aplicar exclusiones ANTES del corte del Top N
+            df_rank = (
+                df_clientes
+                if not excluidos
+                else df_clientes[~df_clientes["cliente"].isin(excluidos)].copy()
+            )
+            if criterio == "Fidelidad (N° de órdenes)":
+                df_rank = df_rank.sort_values(
+                    by=["n_ordenes", "monto_total"], ascending=[False, False]
+                )
+            else:
+                df_rank = df_rank.sort_values(
+                    by=["monto_total", "n_ordenes"], ascending=[False, False]
+                )
+            top_clientes = df_rank.head(top_n)
+
             if not top_clientes.empty:
                 st.markdown("#### 🥇 Mejores clientes (por monto comprado)")
                 fig_clientes = px.bar(
-                    x=top_clientes.values,
-                    y=top_clientes.index,
+                    x=top_clientes["monto_total"].values,
+                    y=top_clientes["cliente"].values,
                     orientation="h",
-                    title="Top 10 clientes",
+                    title=f"Top {len(top_clientes)} clientes",
+                    text=[
+                        f"${monto:,.2f} ({int(ordenes)} órd.)"
+                        for monto, ordenes in zip(
+                            top_clientes["monto_total"], top_clientes["n_ordenes"]
+                        )
+                    ],
                     labels={"x": "Compras ($)", "y": "Cliente"},
                 )
+                fig_clientes.update_traces(textposition="auto")
                 st.plotly_chart(fig_clientes, use_container_width=True)
+
+                # Tabla resumen debajo de la gráfica
+                df_tabla = top_clientes.copy()
+                df_tabla["ticket_promedio"] = (
+                    df_tabla["monto_total"] / df_tabla["n_ordenes"].replace(0, 1)
+                )
+                tabla_show = df_tabla.rename(
+                    columns={
+                        "cliente": "Cliente",
+                        "n_ordenes": "N° Órdenes",
+                        "monto_total": "Monto Total ($)",
+                        "ticket_promedio": "Ticket Promedio ($)",
+                    }
+                )
+                tabla_show = tabla_show.sort_values("Monto Total ($)", ascending=False)
+                st.dataframe(
+                    tabla_show,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Monto Total ($)": st.column_config.NumberColumn(
+                            "Monto Total ($)", format="$ %.2f"
+                        ),
+                        "Ticket Promedio ($)": st.column_config.NumberColumn(
+                            "Ticket Promedio ($)", format="$ %.2f"
+                        ),
+                    },
+                )
 
             # Cumpleañeros del mes
             st.markdown("#### 🎂 Cumpleañeros del mes")

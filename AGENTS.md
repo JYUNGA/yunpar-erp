@@ -37,13 +37,15 @@ streamlit run App.py
 ```
 URL local por defecto: http://localhost:8501
 
-## Migraciones SQL pendientes de revisar (no ejecutar a ciegas)
-- sql/catalogo_digital_v1.sql
-- sql/catalogo_permiso_ordenes.sql
-- sql/disenos_ia_ventas.sql
-- sql/catalogo_antiduplicados.sql
-- sql/disenos_ia_referencias_multiples.sql
-Verificar primero el esquema actual de Supabase.
+## Migraciones SQL aplicadas
+- Migraciones detectadas previamente como pendientes ya fueron ejecutadas en Supabase.
+- Archivos movidos a `sql/aplicadas/` (histórico; no eliminar):
+  - sql/aplicadas/catalogo_digital_v1.sql
+  - sql/aplicadas/catalogo_permiso_ordenes.sql
+  - sql/aplicadas/disenos_ia_ventas.sql
+  - sql/aplicadas/catalogo_antiduplicados.sql
+  - sql/aplicadas/disenos_ia_referencias_multiples.sql
+- Antes de aplicar cualquier nueva migración: verificar primero el esquema actual de Supabase.
 
 ## Reglas obligatorias
 1. Al iniciar cualquier sesión, leer primero `STATUS.md`.
