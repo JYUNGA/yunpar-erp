@@ -4167,6 +4167,50 @@ def seleccionar_artes_referencia(supabase, orden_actual):
 # FUNCIÓN PRINCIPAL
 # =========================================================
 
+def consultar_modelos_por_fecha(admin, campo, fecha):
+    """Cuenta modelos, no imágenes, por día calendario de Ecuador."""
+    zona = pytz.timezone("America/Guayaquil")
+    inicio = zona.localize(datetime.combine(fecha, datetime.min.time()))
+    fin = inicio + pd.Timedelta(days=1)
+    respuesta = (
+        admin.table("catalogo_disenos")
+        .select("id", count="exact", head=True)
+        .gte(campo, inicio.isoformat())
+        .lt(campo, fin.isoformat())
+        .execute()
+    )
+    if respuesta.count is None:
+        raise RuntimeError("No se recibió el total de modelos.")
+    return respuesta.count
+
+
+def mostrar_productividad_diaria_catalogo(admin):
+    """Los indicadores diarios no alteran los acumulados ni la bandeja."""
+    with st.container(border=True):
+        st.markdown("#### 📅 Productividad diaria del catálogo")
+        fecha = st.date_input(
+            "Consultar fecha",
+            value=datetime.now(pytz.timezone("America/Guayaquil")).date(),
+            key="preparacion_catalogo_fecha_productividad",
+            format="DD/MM/YYYY",
+        )
+        col_creados, col_publicados = st.columns(2)
+        with col_creados:
+            try:
+                creados = consultar_modelos_por_fecha(admin, "created_at", fecha)
+                st.metric("Modelos creados en la fecha", creados)
+            except Exception:
+                st.metric("Modelos creados en la fecha", "—")
+                st.caption("No se pudo consultar la fecha de creación.")
+        with col_publicados:
+            try:
+                publicados = consultar_modelos_por_fecha(admin, "published_at", fecha)
+                st.metric("Modelos publicados en la fecha", publicados)
+            except Exception:
+                st.metric("Modelos publicados en la fecha", "—")
+                st.caption("No se dispone de la fecha real de publicación.")
+
+
 def render(
     supabase,
 ):
@@ -4243,8 +4287,13 @@ def render(
         st.error(f"No se pudieron consultar las órdenes o el catálogo: {e}")
         return
 
+    # Solo las ORD corresponden a la preparación de catálogo.
+    ordenes_ord = [
+        orden for orden in ordenes
+        if str(orden.get("codigo_orden") or "").strip().upper().startswith("ORD")
+    ]
     elegibles = []
-    for orden in ordenes:
+    for orden in ordenes_ord:
         estado = str(orden.get("estado") or "").strip().upper()
         if orden.get("catalogo_permitido") is not True or estado in (
             "ANULADO", "ANULADA", "CANCELADO", "CANCELADA", "VENTA DIRECTA", "VENTA_DIRECTA"
@@ -4276,9 +4325,30 @@ def render(
         st.session_state[clave] = grupo
 
     with st.container(border=True):
-        st.metric("Total de órdenes elegibles", len(elegibles))
-        st.button("Ver todas", key="prep_ver_todas", on_click=elegir, args=("Todas",))
-    tarjetas = [("Falta arte", "🖼️ Falta arte", "Autorizadas sin arte principal."),
+        st.markdown("#### 📊 Desglose general de órdenes ORD")
+        autorizadas = [o for o in ordenes_ord if o.get("catalogo_permitido") is True]
+        no_autorizadas = sum(o.get("catalogo_permitido") is False for o in ordenes_ord)
+        pendientes = len(ordenes_ord) - len(autorizadas) - no_autorizadas
+        resumen = pd.DataFrame([
+            {"Clasificación": "Total de órdenes", "Cantidad": len(ordenes_ord)},
+            {"Clasificación": "Autorizadas", "Cantidad": len(autorizadas)},
+            {"Clasificación": "No autorizadas", "Cantidad": no_autorizadas},
+            {"Clasificación": "Autorizadas sin arte final",
+             "Cantidad": sum(not tiene_arte_principal(o) for o in autorizadas)},
+        ])
+        st.dataframe(resumen, hide_index=True, width="stretch")
+        # No se crea una categoría operativa de pendientes ni se altera el dato.
+        if pendientes:
+            st.caption(f"{pendientes} órdenes todavía no tienen decisión registrada y no ingresan al catálogo.")
+        if len(autorizadas) != len(elegibles):
+            st.caption(f"{len(autorizadas) - len(elegibles)} autorizadas no ingresan por su estado de producción.")
+
+    mostrar_productividad_diaria_catalogo(admin)
+    st.divider()
+    st.markdown("#### 📋 Estado general del catálogo")
+    st.caption("Acumulado de las órdenes autorizadas.")
+    st.button("Ver todas", key="prep_ver_todas", on_click=elegir, args=("Todas",))
+    tarjetas = [("Falta arte", "🖼️ Falta arte final", "Autorizadas sin arte principal."),
                 ("Listas", "📥 Listas para preparar", "Con arte y sin diseño enviado."),
                 ("Borradores", "📝 En borrador", "Pendientes de publicación."),
                 ("Publicadas", "🌐 Publicadas", "Disponibles para los clientes.")]

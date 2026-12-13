@@ -377,13 +377,20 @@ def guardar_decision_catalogo_orden(
     orden_id,
     permitido,
     motivo="",
+    arte_final=None,
+    decision_modificada=True,
 ):
     """
-    Guarda una decisión explícita:
+    Guarda una decisión explícita y, si corresponde, el arte principal en la misma actualización:
       True  -> puede ir al catálogo
       False -> no puede ir al catálogo
       None  -> pendiente de decidir
     """
+    if permitido is not True and permitido is not False:
+        raise ValueError("Debe elegir si el diseño puede ir al catálogo.")
+    if permitido is False and not str(motivo).strip():
+        raise ValueError("Debe especificar el motivo de privacidad.")
+
     payload = {
         "catalogo_permitido": permitido,
         "catalogo_motivo": (
@@ -400,12 +407,19 @@ def guardar_decision_catalogo_orden(
         ),
     }
 
-    (
-        supabase.table("ordenes")
-        .update(payload)
-        .eq("id", orden_id)
-        .execute()
-    )
+    if not decision_modificada:
+        payload = {}
+    if arte_final is not None:
+        payload["url_arte_final"] = arte_final
+    if payload:
+        respuesta = (
+            supabase.table("ordenes")
+            .update(payload)
+            .eq("id", orden_id)
+            .execute()
+        )
+        if not respuesta.data:
+            raise RuntimeError("No se confirmó el guardado de la orden.")
 
     return True
 
@@ -1066,14 +1080,19 @@ def render(supabase):
                 # --------------------------------------------------------------
                 # DECISIÓN COMERCIAL: ¿PUEDE IR AL CATÁLOGO?
                 # --------------------------------------------------------------
-                st.markdown("###### 📢 Publicación en catálogo")
+                requiere_decision_catalogo = str(cod_on or "").strip().upper().startswith("ORD")
+                nuevo_valor = None
+                nuevo_motivo = ""
+                decision_modificada = False
+                decision_valida = not requiere_decision_catalogo
 
-                estado_catalogo = obtener_decision_catalogo_orden(
-                    supabase,
-                    id_s,
-                )
+                if requiere_decision_catalogo:
+                    st.markdown("###### 📢 Publicación en catálogo")
+                    estado_catalogo = obtener_decision_catalogo_orden(supabase, id_s)
+                else:
+                    estado_catalogo = {"disponible": False}
 
-                if not estado_catalogo.get("disponible"):
+                if requiere_decision_catalogo and not estado_catalogo.get("disponible"):
                     st.warning(
                         "⚠️ Esta función ya está preparada en el código, "
                         "pero falta activar sus campos en Supabase."
@@ -1083,7 +1102,7 @@ def render(supabase):
                         "sql/catalogo_permiso_ordenes.sql aparecerán aquí "
                         "las opciones «Puede ir» / «No puede ir»."
                     )
-                else:
+                elif requiere_decision_catalogo:
                     permitido_actual = estado_catalogo.get("permitido")
                     motivo_actual = (
                         estado_catalogo.get("motivo")
@@ -1161,58 +1180,19 @@ def render(supabase):
                         else:
                             motivo_catalogo = motivo_elegido
 
-                    if st.button(
-                        "💾 Guardar decisión de catálogo",
-                        type="secondary",
-                        use_container_width=True,
-                        key=f"guardar_decision_catalogo_{id_s}",
-                    ):
-                        try:
-                            if decision_catalogo == "✅ Puede ir al catálogo":
-                                nuevo_valor = True
-                                nuevo_motivo = ""
-                            elif decision_catalogo == "🔒 No puede ir al catálogo":
-                                nuevo_valor = False
-                                nuevo_motivo = motivo_catalogo
+                    if decision_catalogo == "✅ Puede ir al catálogo":
+                        nuevo_valor = True
+                    elif decision_catalogo == "🔒 No puede ir al catálogo":
+                        nuevo_valor = False
+                        nuevo_motivo = str(motivo_catalogo).strip()
 
-                                if not str(nuevo_motivo).strip():
-                                    st.warning(
-                                        "Selecciona o escribe el motivo "
-                                        "para mantener el diseño privado."
-                                    )
-                                    st.stop()
-                            else:
-                                nuevo_valor = None
-                                nuevo_motivo = ""
-
-                            guardar_decision_catalogo_orden(
-                                supabase,
-                                id_s,
-                                nuevo_valor,
-                                nuevo_motivo,
-                            )
-
-                            if nuevo_valor is True:
-                                st.success(
-                                    "✅ Guardado: este diseño puede ir al catálogo."
-                                )
-                            elif nuevo_valor is False:
-                                st.success(
-                                    "🔒 Guardado: este diseño se mantendrá privado."
-                                )
-                            else:
-                                st.success(
-                                    "⏳ Guardado: la decisión quedó pendiente."
-                                )
-
-                            time.sleep(0.5)
-                            st.rerun()
-
-                        except Exception as e:
-                            st.error(
-                                "No se pudo guardar la decisión de catálogo: "
-                                f"{e}"
-                            )
+                    decision_valida = nuevo_valor is not None and (
+                        nuevo_valor is True or bool(nuevo_motivo)
+                    )
+                    decision_modificada = (
+                        nuevo_valor is not permitido_actual
+                        or (nuevo_valor is False and nuevo_motivo != motivo_actual)
+                    )
 
                 st.divider()
 
@@ -1269,10 +1249,18 @@ def render(supabase):
                                 "⭐ Hacer principal",
                                 key=f"principal_arte_extra_{id_s}_{indice}_{arte_extra['nombre']}",
                                 use_container_width=True,
+                                disabled=not decision_valida,
                             ):
-                                supabase.table("ordenes").update(
-                                    {"url_arte_final": arte_extra["url"]}
-                                ).eq("id", id_s).execute()
+                                if requiere_decision_catalogo:
+                                    guardar_decision_catalogo_orden(
+                                        supabase, id_s, nuevo_valor, nuevo_motivo,
+                                        arte_final=arte_extra["url"],
+                                        decision_modificada=decision_modificada,
+                                    )
+                                else:
+                                    supabase.table("ordenes").update(
+                                        {"url_arte_final": arte_extra["url"]}
+                                    ).eq("id", id_s).execute()
                                 st.success("⭐ Arte principal actualizado.")
                                 time.sleep(0.5)
                                 st.rerun()
@@ -1339,9 +1327,17 @@ def render(supabase):
                     type="primary",
                     use_container_width=True,
                     key=f"guardar_artes_multi_{id_s}",
-                    disabled=not bool(nuevos_artes),
+                    disabled=not (
+                        decision_valida
+                        and (bool(nuevos_artes) or (
+                            requiere_decision_catalogo and tiene_arte_principal
+                            and decision_modificada
+                        ))
+                    ),
                 ):
-                    if nuevos_artes:
+                    if not decision_valida or not (tiene_arte_principal or nuevos_artes):
+                        st.warning("Selecciona la decisión del catálogo y adjunta el arte final.")
+                    elif nuevos_artes:
                         with st.spinner("Subiendo..."):
                             subidos = []
                             nuevos_reales = 0
@@ -1373,6 +1369,7 @@ def render(supabase):
                                         nuevos_reales += 1
 
                             if subidos:
+                                url_principal_nueva = None
                                 # El operador decide explícitamente cuál será el arte principal.
                                 # Si existe uno previo y eligió conservarlo, url_arte_final no cambia.
                                 if indice_principal != -1:
@@ -1387,15 +1384,29 @@ def render(supabase):
                                     )
 
                                     if principal_subido:
-                                        supabase.table("ordenes").update(
-                                            {"url_arte_final": principal_subido["url"]}
-                                        ).eq("id", id_s).execute()
+                                        url_principal_nueva = principal_subido["url"]
                                     else:
                                         st.error(
                                             "Los archivos se procesaron, pero el archivo "
                                             "elegido como principal no pudo subirse."
                                         )
                                         st.stop()
+
+                                # La decisión se guarda únicamente después de procesar
+                                # correctamente el arte principal, en la misma actualización.
+                                if requiere_decision_catalogo:
+                                    if not (tiene_arte_principal or url_principal_nueva):
+                                        st.error("No hay arte final válido. No se guardó la decisión.")
+                                        st.stop()
+                                    guardar_decision_catalogo_orden(
+                                        supabase, id_s, nuevo_valor, nuevo_motivo,
+                                        arte_final=url_principal_nueva,
+                                        decision_modificada=decision_modificada,
+                                    )
+                                elif url_principal_nueva:
+                                    supabase.table("ordenes").update(
+                                        {"url_arte_final": url_principal_nueva}
+                                    ).eq("id", id_s).execute()
 
                                 if reutilizados:
                                     st.success(
@@ -1412,8 +1423,23 @@ def render(supabase):
                                 st.rerun()
                             else:
                                 st.error("❌ No se pudo guardar ningún archivo.")
+                    elif requiere_decision_catalogo and tiene_arte_principal:
+                        # Un arte existente no necesita volver a cargarse para decidir.
+                        guardar_decision_catalogo_orden(
+                            supabase, id_s, nuevo_valor, nuevo_motivo,
+                            decision_modificada=decision_modificada,
+                        )
+                        st.success("✅ Decisión de catálogo guardada con el arte final existente.")
+                        time.sleep(0.5)
+                        st.rerun()
                     else:
                         st.warning("⚠️ Debes seleccionar al menos un archivo primero.")
+
+                if requiere_decision_catalogo and estado_catalogo.get("disponible"):
+                    if nuevo_valor is None:
+                        st.markdown(":red[Debe decidir si el diseño puede ir al catálogo.]")
+                    elif not decision_valida:
+                        st.markdown(":red[Debe especificar el motivo para mantener el diseño privado.]")
 
     # --------------------------------------------------------------------------
     # C.2: VISTA 2 - EDITOR DE ORDEN (NUEVO/EDITAR)
