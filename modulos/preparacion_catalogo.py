@@ -6,6 +6,8 @@ import io
 import json
 import re
 import urllib.request
+from urllib.parse import urlsplit, unquote
+from hashlib import sha256
 
 from datetime import datetime
 from pathlib import Path
@@ -199,9 +201,32 @@ def convertir_lista_a_texto(valor):
 # PROMPT ESTANDARIZADO PARA MOCKUPS
 # =========================================================
 
+TIPOS_PRENDA_MOCKUP = [
+    "✨ Automático (como funciona actualmente)",
+    "👕 Camiseta deportiva",
+    "👕 Uniforme deportivo completo",
+    "👕 Buzo sin capucha",
+    "👕 Buzo con capucha",
+    "👔 Camisa polo",
+    "👕 Camisa V cruzada",
+]
+
+INSTRUCCIONES_TIPO_PRENDA = {
+    "👕 Camiseta deportiva": "Genera una camiseta deportiva, respetando el cuello, las mangas y todos los detalles del arte seleccionado. No agregues pantaloneta ni otras prendas.",
+    "👕 Uniforme deportivo completo": "Genera un solo conjunto deportivo coherente. Combina únicamente las prendas representadas en los artes seleccionados que correspondan al mismo uniforme. No inventes prendas faltantes ni mezcles variantes distintas.",
+    "👕 Buzo sin capucha": "Genera un buzo de manga larga sin capucha, con cuello redondo. No agregues capucha.",
+    "👕 Buzo con capucha": "Genera un buzo de manga larga con capucha visible y coherente en las cuatro vistas.",
+    "👔 Camisa polo": "Genera una camisa polo con cuello tipo polo y abertura frontal con botones.",
+    "👕 Camisa V cruzada": "Genera una camisa de manga corta con cuello camisero y abertura en V cruzada, sin botones ni cremallera.",
+}
+
+
 def generar_prompt_mockup(
     presentacion,
     vista,
+    tipo_prenda=None,
+    cantidad_artes=1,
+    instrucciones_adicionales="",
 ):
 
     presentacion = normalizar_presentacion_legacy(
@@ -290,6 +315,55 @@ No crear una prenda diferente.
 Genera solamente:
 {vista}.
 """
+
+    instruccion_prenda = INSTRUCCIONES_TIPO_PRENDA.get(tipo_prenda)
+    if instruccion_prenda:
+        prompt += (
+            "\nTIPO DE PRENDA OBLIGATORIO:\n"
+            + instruccion_prenda
+            + "\nEsta selección prevalece sobre la forma de la prenda del arte original. "
+            "Conserva exactamente sus colores, textos, logotipos y diseño gráfico. "
+            "Mantén el mismo tipo de prenda en las cuatro vistas.\n"
+        )
+
+    if cantidad_artes > 1:
+        prompt = prompt.replace(
+            "el arte de referencia proporcionado.",
+            "los artes de referencia seleccionados.",
+        )
+        prompt += (
+            f"\nARTES DE REFERENCIA: {cantidad_artes} imágenes independientes, "
+            "numeradas según su orden de envío. "
+            "Usa únicamente las referencias seleccionadas y aplica cada imagen "
+            "a la parte de la prenda o uniforme que representa. No mezcles "
+            "variantes incompatibles ni inventes datos. "
+            "Produce un solo mockup de la vista solicitada, nunca un collage.\n"
+        )
+    if tipo_prenda == "👕 Uniforme deportivo completo" or (
+        cantidad_artes > 1 and tipo_prenda in (None, TIPOS_PRENDA_MOCKUP[0])
+    ):
+        prompt = prompt.replace(
+            "12. No agregues otras prendas.",
+            "12. No agregues prendas que no estén representadas en los artes seleccionados. "
+            "Si representan partes compatibles de un mismo uniforme, intégralas "
+            "en un solo conjunto, no en productos separados.",
+        )
+    elif cantidad_artes > 1:
+        prompt += (
+            "\nSi se seleccionó un tipo de prenda específico, usa solamente "
+            "las referencias pertinentes a esa prenda.\n"
+        )
+
+    if instrucciones_adicionales.strip():
+        prompt += (
+            "\nINSTRUCCIONES ADICIONALES DEL OPERADOR (opcional):\n"
+            "Aplícalas únicamente si son compatibles con el arte seleccionado, "
+            "el tipo de prenda, la presentación y todas las reglas oficiales "
+            "YUNPAR. No permiten cambiar gráficos, colores, textos, logotipos "
+            "ni el estándar visual.\n"
+            + instrucciones_adicionales.strip()
+            + "\nFIN DE INSTRUCCIONES ADICIONALES. Las reglas YUNPAR prevalecen.\n"
+        )
 
     return prompt.strip()
 
@@ -1238,6 +1312,8 @@ def construir_paquete_catalogo(
             )
         ),
 
+        "artes_referencia": datos_mockups.get("artes_referencia", []),
+
         "observacion_operador": (
             observacion_operador.strip()
         ),
@@ -1484,6 +1560,9 @@ def generar_mockup_automatico(
     presentacion,
     vista,
     referencia_frente=None,
+    tipo_prenda=None,
+    artes_referencia=None,
+    instrucciones_adicionales="",
 ):
 
     if (
@@ -1512,15 +1591,23 @@ def generar_mockup_automatico(
             "en secrets.toml."
         )
 
-    arte_original = (
-        descargar_imagen_desde_url(
-            arte_url
-        )
+    urls_artes = list(artes_referencia) if artes_referencia is not None else (
+        [arte_url] if arte_url else []
     )
+    if not urls_artes:
+        raise RuntimeError("Selecciona al menos un arte de referencia.")
+
+    # Cada arte se descarga por separado, nunca se convierte en un collage.
+    artes_originales = [
+        descargar_imagen_desde_url(url) for url in urls_artes
+    ]
 
     prompt = generar_prompt_mockup(
         presentacion,
         vista,
+        tipo_prenda=tipo_prenda,
+        cantidad_artes=len(artes_originales),
+        instrucciones_adicionales=instrucciones_adicionales,
     )
 
     if (
@@ -1541,10 +1628,15 @@ proporciones, volumen, iluminación, fondo y estilo fotográfico.
 Cambia únicamente el ángulo para producir la vista solicitada.
 No copies el frente cuando se solicita espalda o lateral.
 """
+        if len(artes_originales) > 1:
+            prompt = prompt.replace(
+                "La segunda imagen adjunta es el mockup FRONTAL ya aprobado de esta misma prenda.",
+                "La última imagen adjunta, después de los artes originales, es el mockup FRONTAL ya aprobado de este mismo producto.",
+            )
 
         contenidos = [
             prompt,
-            arte_original,
+            *artes_originales,
             referencia,
         ]
 
@@ -1552,7 +1644,7 @@ No copies el frente cuando se solicita espalda o lateral.
 
         contenidos = [
             prompt,
-            arte_original,
+            *artes_originales,
         ]
 
     cliente = genai_imagen.Client(
@@ -1694,6 +1786,9 @@ def mostrar_generador_ia_vista(
     slug,
     referencia_frente=None,
     habilitado=True,
+    tipo_prenda=None,
+    artes_referencia=None,
+    instrucciones_adicionales="",
 ):
 
     clave_resultado = (
@@ -1759,6 +1854,9 @@ def mostrar_generador_ia_vista(
                         arte_url=arte_url,
                         presentacion=presentacion,
                         vista=vista,
+                        tipo_prenda=tipo_prenda,
+                        artes_referencia=artes_referencia,
+                        instrucciones_adicionales=instrucciones_adicionales,
                         referencia_frente=(
                             referencia_frente
                             if vista != "Frente"
@@ -1869,6 +1967,7 @@ def mostrar_generador_ia_vista(
 
 def mostrar_paso_2(
     orden_actual,
+    artes_referencia=None,
 ):
 
     st.divider()
@@ -1894,6 +1993,13 @@ def mostrar_paso_2(
     arte_url = orden_actual.get(
         "Arte"
     )
+    artes_referencia = list(artes_referencia) if artes_referencia is not None else (
+        [arte_url] if arte_url else []
+    )
+    if not artes_referencia:
+        st.warning("Selecciona al menos un arte de referencia para continuar.")
+        return False, {}
+    arte_url = artes_referencia[0]
 
     col_info1, col_info2 = (
         st.columns(2)
@@ -1977,6 +2083,21 @@ def mostrar_paso_2(
             "y después cargar las cuatro vistas aquí."
         )
 
+    with st.container(border=True):
+        st.markdown("**👕 Tipo de prenda**")
+        tipo_prenda = st.selectbox(
+            "Selecciona la prenda que deseas generar.",
+            TIPOS_PRENDA_MOCKUP,
+            key=f"preparacion_tipo_prenda_{orden_id}",
+        )
+
+    clave_tipo_anterior = f"preparacion_tipo_prenda_anterior_{orden_id}"
+    tipo_anterior = st.session_state.get(clave_tipo_anterior, TIPOS_PRENDA_MOCKUP[0])
+    if tipo_anterior != tipo_prenda:
+        limpiar_memoria_mockups_orden(orden_id)
+        st.info("🔄 Cambiaste el tipo de prenda. Se limpiaron los resultados temporales de esta orden para evitar mezclar prendas.")
+    st.session_state[clave_tipo_anterior] = tipo_prenda
+
     st.markdown(
         "### 👕 Presentación del mockup"
     )
@@ -2057,37 +2178,34 @@ def mostrar_paso_2(
         f"{formato_presentacion(presentacion)}"
     )
 
+    st.markdown("### 📝 Instrucciones adicionales")
+    instrucciones_adicionales = st.text_area(
+        "Instrucciones adicionales (opcional)",
+        label_visibility="collapsed",
+        placeholder=(
+            "Ejemplo: referencia 1 para la camiseta, referencia 2 para la "
+            "pantaloneta. Respetar el cuello original."
+        ),
+        key=f"preparacion_instrucciones_adicionales_{orden_id}",
+    ).strip()
+    st.caption("Opcional. No reemplaza las reglas oficiales de YUNPAR.")
+    clave_instrucciones = f"preparacion_instrucciones_anteriores_{orden_id}"
+    if st.session_state.get(clave_instrucciones, "") != instrucciones_adicionales:
+        limpiar_memoria_mockups_orden(orden_id)
+        st.info("Cambiaste las instrucciones. Se limpiaron los resultados temporales de esta orden.")
+    st.session_state[clave_instrucciones] = instrucciones_adicionales
+
     with st.expander(
         "🎨 Ver arte original",
         expanded=False,
     ):
 
-        if arte_url:
-
+        for numero, url in enumerate(artes_referencia, 1):
             try:
-
-                st.image(
-                    arte_url,
-                    width="stretch",
-                )
-
+                st.image(url, caption=f"Referencia {numero}", width="stretch")
             except Exception:
-
-                st.warning(
-                    "No se pudo mostrar "
-                    "la vista previa del arte."
-                )
-
-                st.write(
-                    arte_url
-                )
-
-        else:
-
-            st.warning(
-                "No existe una URL de arte "
-                "para esta orden."
-            )
+                st.warning(f"No se pudo mostrar la referencia {numero}.")
+                st.write(url)
 
     st.markdown(
         "### 🧠 Prompt oficial YUNPAR"
@@ -2123,6 +2241,9 @@ def mostrar_paso_2(
     prompt_actual = generar_prompt_mockup(
         presentacion,
         vista_prompt,
+        tipo_prenda=tipo_prenda,
+        cantidad_artes=len(artes_referencia),
+        instrucciones_adicionales=instrucciones_adicionales,
     )
 
     with st.expander(
@@ -2199,6 +2320,9 @@ def mostrar_paso_2(
                 arte_url=arte_url,
                 presentacion=presentacion,
                 vista="Frente",
+                tipo_prenda=tipo_prenda,
+                artes_referencia=artes_referencia,
+                instrucciones_adicionales=instrucciones_adicionales,
                 slug="frente",
                 habilitado=True,
             )
@@ -2212,6 +2336,9 @@ def mostrar_paso_2(
                 arte_url=arte_url,
                 presentacion=presentacion,
                 vista="Espalda",
+                tipo_prenda=tipo_prenda,
+                artes_referencia=artes_referencia,
+                instrucciones_adicionales=instrucciones_adicionales,
                 slug="espalda",
                 referencia_frente=frente,
                 habilitado=(
@@ -2232,6 +2359,9 @@ def mostrar_paso_2(
                 arte_url=arte_url,
                 presentacion=presentacion,
                 vista="Lateral derecho",
+                tipo_prenda=tipo_prenda,
+                artes_referencia=artes_referencia,
+                instrucciones_adicionales=instrucciones_adicionales,
                 slug="lateral_derecho",
                 referencia_frente=frente,
                 habilitado=(
@@ -2252,6 +2382,9 @@ def mostrar_paso_2(
                 arte_url=arte_url,
                 presentacion=presentacion,
                 vista="Lateral izquierdo",
+                tipo_prenda=tipo_prenda,
+                artes_referencia=artes_referencia,
+                instrucciones_adicionales=instrucciones_adicionales,
                 slug="lateral_izquierdo",
                 referencia_frente=frente,
                 habilitado=(
@@ -2557,6 +2690,7 @@ def mostrar_paso_2(
         "codigo": codigo,
         "presentacion": presentacion,
         "metodo": metodo,
+        "artes_referencia": artes_referencia,
         "frente": frente,
         "espalda": espalda,
         "lateral_derecho": lateral_derecho,
@@ -3668,10 +3802,9 @@ def mostrar_paso_4(
                 "",
             ),
 
-            "arte_original": orden_actual.get(
-                "Arte",
-                "",
-            ),
+            "arte_original": (
+                datos_mockups.get("artes_referencia") or [orden_actual.get("Arte", "")]
+            )[0],
 
             "tipo_producto": paquete.get(
                 "tipo_producto",
@@ -3909,6 +4042,128 @@ def consultar_codigos_enviados_catalogo(tamano_pagina=500):
 
 
 # =========================================================
+# ARTES DE REFERENCIA DE LA ORDEN (SOLO LECTURA)
+# =========================================================
+
+def consultar_artes_referencia(supabase, orden_actual):
+    """Lee el arte principal y los archivos de la carpeta existente de Producción."""
+    artes = []
+    vistos = set()
+    no_compatibles = []
+
+    def agregar(url, nombre, principal=False):
+        url = str(url or "").strip()
+        if not url:
+            return
+        partes = urlsplit(url)
+        identidad = (partes.scheme, partes.netloc, unquote(partes.path))
+        if identidad in vistos:
+            return
+        vistos.add(identidad)
+        if unquote(partes.path).lower().endswith(".pdf"):
+            no_compatibles.append(nombre)
+            return
+        artes.append({"url": url, "nombre": nombre, "principal": principal})
+
+    agregar(orden_actual.get("Arte"), "Arte principal", principal=True)
+    codigo = str(orden_actual.get("Código") or "").strip()
+    if not codigo:
+        return artes, no_compatibles, False
+
+    # Mismo nombre de carpeta que utiliza subir_arte_multiple_orden en Producción.
+    codigo_seguro = "".join(
+        c if c.isalnum() or c in ("-", "_") else "_" for c in codigo
+    )
+    carpeta = f"artes_orden/{codigo_seguro}"
+    consulta_incompleta = False
+    try:
+        bucket = supabase.storage.from_("ordenes_produccion")
+        inicio = 0
+        while True:
+            archivos = bucket.list(carpeta, {
+                "limit": 100,
+                "offset": inicio,
+                "sortBy": {"column": "name", "order": "asc"},
+            }) or []
+            for archivo in archivos:
+                nombre = archivo.get("name") if isinstance(archivo, dict) else None
+                if not nombre or "/" in nombre or "\\" in nombre:
+                    continue
+                if Path(nombre).suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".pdf"):
+                    continue
+                agregar(bucket.get_public_url(f"{carpeta}/{nombre}"), nombre)
+            if len(archivos) < 100:
+                break
+            inicio += len(archivos)
+    except Exception:
+        consulta_incompleta = True
+
+    return artes, no_compatibles, consulta_incompleta
+
+
+def seleccionar_artes_referencia(supabase, orden_actual):
+    """Selector por orden, sin modificar archivos ni permisos en Supabase."""
+    orden_id = orden_actual.get("ID")
+    artes, no_compatibles, consulta_incompleta = consultar_artes_referencia(
+        supabase, orden_actual
+    )
+    st.markdown("### 🖼️ Artes de referencia")
+    st.caption("Selecciona uno o varios artes de la orden.")
+    if consulta_incompleta:
+        st.warning(
+            "No se pudieron consultar todos los artes adicionales. "
+            "Comprueba la conexión y vuelve a seleccionar la orden."
+        )
+    if no_compatibles:
+        st.caption(
+            f"{len(no_compatibles)} archivo(s) PDF no seleccionables. "
+            "Para generar mockups se necesitan artes en formato de imagen."
+        )
+
+    seleccionados = []
+    etiquetas = []
+    for inicio in range(0, len(artes), 3):
+        lote = artes[inicio:inicio + 3]
+        columnas = st.columns(len(lote))
+        for indice, (columna, arte) in enumerate(zip(columnas, lote), inicio + 1):
+            url = arte["url"]
+            etiqueta = "Arte principal" if arte["principal"] else f"Arte {indice}"
+            # Una clave estable por archivo evita transferir selecciones entre órdenes.
+            digest = sha256(url.encode("utf-8")).hexdigest()
+            with columna:
+                with st.container(border=True):
+                    try:
+                        st.image(url, width="stretch")
+                    except Exception:
+                        st.caption("Vista previa no disponible.")
+                    if st.checkbox(
+                        etiqueta,
+                        value=arte["principal"],
+                        key=f"preparacion_arte_ref_{orden_id}_{digest}",
+                    ):
+                        seleccionados.append(url)
+                        etiquetas.append(etiqueta)
+    if seleccionados:
+        st.caption(f"{len(seleccionados)} arte(s) seleccionados para generar el mockup.")
+        if len(artes) > 1:
+            st.caption(" · ".join(
+                f"Referencia {i}: {etiqueta}"
+                for i, etiqueta in enumerate(etiquetas, 1)
+            ))
+    else:
+        st.warning("Selecciona al menos un arte para continuar.")
+
+    clave = f"preparacion_artes_anteriores_{orden_id}"
+    firma = tuple(seleccionados)
+    anterior = st.session_state.get(clave)
+    if anterior is not None and anterior != firma:
+        limpiar_memoria_mockups_orden(orden_id)
+        st.info("Cambiaste los artes de referencia. Se limpiaron los resultados temporales de esta orden.")
+    st.session_state[clave] = firma
+    return seleccionados
+
+
+# =========================================================
 # FUNCIÓN PRINCIPAL
 # =========================================================
 
@@ -3967,80 +4222,79 @@ def render(
     st.divider()
 
     st.markdown("## 1️⃣ Control de órdenes para catálogo")
-    st.caption(
-        "Se revisan todas las órdenes de la base. Solo las autorizadas, "
-        "vigentes y con arte pueden continuar a la creación de mockups."
-    )
-
+    st.caption("Gestiona exclusivamente las órdenes autorizadas para el catálogo digital de YUNPAR.")
     try:
         ordenes = consultar_ordenes_preparacion(supabase)
+        admin = catalogo_db.obtener_cliente_admin()
+        estados = {}
+        inicio = 0
+        while True:
+            lote = (admin.table("catalogo_disenos")
+                    .select("codigo_orden_origen, estado").order("id")
+                    .range(inicio, inicio + 499).execute().data or [])
+            for diseno in lote:
+                codigo = str(diseno.get("codigo_orden_origen") or "").strip().casefold()
+                if codigo:
+                    estados.setdefault(codigo, set()).add(str(diseno.get("estado") or "").strip().upper())
+            if len(lote) < 500:
+                break
+            inicio += 500
     except Exception as e:
-        st.error(f"❌ No se pudieron consultar las órdenes: {e}")
+        st.error(f"No se pudieron consultar las órdenes o el catálogo: {e}")
         return
 
+    elegibles = []
     for orden in ordenes:
-        arte = (orden.get("url_arte_final") or orden.get("url_diseno_final"))
-        orden["arte_preparacion"] = (
-            str(arte).strip() if arte is not None and str(arte).strip() else None
-        )
-        orden["grupo_preparacion"] = clasificar_orden_preparacion(orden)
+        estado = str(orden.get("estado") or "").strip().upper()
+        if orden.get("catalogo_permitido") is not True or estado in (
+            "ANULADO", "ANULADA", "CANCELADO", "CANCELADA", "VENTA DIRECTA", "VENTA_DIRECTA"
+        ):
+            continue
+        arte = next((str(orden[c]).strip() for c in ("url_arte_final", "url_diseno_final")
+                     if orden.get(c) is not None and str(orden[c]).strip()), None)
+        orden["arte_preparacion"] = arte
+        codigo = str(orden.get("codigo_orden") or "").strip().casefold()
+        existentes = estados.get(codigo, set())
+        if "PUBLICADO" in existentes:
+            grupo = "Publicadas"
+        elif "BORRADOR" in existentes:
+            grupo = "Borradores"
+        elif existentes:
+            grupo = "Otros estados"
+        else:
+            grupo = "Listas" if arte else "Falta arte"
+        orden["grupo_preparacion"] = grupo
+        elegibles.append(orden)
 
-    total_ordenes = len(ordenes)
-    total_arte = sum(tiene_arte_principal(o) for o in ordenes)
-    total_autorizadas = sum(
-        o.get("catalogo_permitido") is True and tiene_arte_principal(o)
-        for o in ordenes
-    )
-    total_pendientes = sum(
-        o.get("catalogo_permitido") is None and tiene_arte_principal(o)
-        for o in ordenes
-    )
-    total_excluidas = sum(o.get("catalogo_permitido") is False for o in ordenes)
-    total_sin_arte = total_ordenes - total_arte
+    opciones = ["Todas", "Falta arte", "Listas", "Borradores", "Publicadas"]
+    if any(o["grupo_preparacion"] == "Otros estados" for o in elegibles):
+        opciones.append("Otros estados")
+    clave = "preparacion_filtro_v3"
+    if st.session_state.get(clave) not in opciones:
+        st.session_state[clave] = "Todas"
+    def elegir(grupo):
+        st.session_state[clave] = grupo
 
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric("Órdenes totales", total_ordenes)
-        st.metric("Con arte principal", total_arte)
-    with col2:
-        st.metric("Autorizadas con arte", total_autorizadas)
-        st.metric("Pendientes con arte", total_pendientes)
-    with col3:
-        st.metric("Excluidas", total_excluidas)
-        st.metric("Sin arte principal", total_sin_arte)
-
-    st.caption(
-        "Los conteos incluyen órdenes históricas y anuladas. 'Sin arte principal' "
-        "significa que no hay URL principal registrada; podrían existir "
-        "archivos adicionales en Producción."
-    )
-
-    # Solo mostrar órdenes que Producción autorizó para el catálogo.
-    opciones = ["✅ Autorizadas con arte"]
-    vista = st.selectbox(
-        "Qué órdenes deseas revisar",
-        opciones,
-        key="preparacion_filtro_estado_catalogo",
-    )
-
-    col_bus1, col_bus2 = st.columns(2)
-    with col_bus1:
-        buscar_codigo = st.text_input(
-            "Buscar por código de orden",
-            placeholder="Ej: ORD-7259",
-            key="preparacion_buscar_codigo",
-        )
-    with col_bus2:
-        buscar_cliente = st.text_input(
-            "Buscar por cliente",
-            placeholder="Ej: AGRISUM",
-            key="preparacion_buscar_cliente",
-        )
-
-    ordenes_vista = [
-        orden for orden in ordenes if orden["grupo_preparacion"] == vista
-    ]
-
+    with st.container(border=True):
+        st.metric("Total de órdenes elegibles", len(elegibles))
+        st.button("Ver todas", key="prep_ver_todas", on_click=elegir, args=("Todas",))
+    tarjetas = [("Falta arte", "🖼️ Falta arte", "Autorizadas sin arte principal."),
+                ("Listas", "📥 Listas para preparar", "Con arte y sin diseño enviado."),
+                ("Borradores", "📝 En borrador", "Pendientes de publicación."),
+                ("Publicadas", "🌐 Publicadas", "Disponibles para los clientes.")]
+    if "Otros estados" in opciones:
+        tarjetas.append(("Otros estados", "Otros estados", "Diseños ocultos u otros estados registrados."))
+    for inicio in range(0, len(tarjetas), 2):
+        columnas = st.columns(2)
+        for col, (grupo, titulo, descripcion) in zip(columnas, tarjetas[inicio:inicio+2]):
+            with col:
+                with st.container(border=True):
+                    st.metric(titulo, sum(o["grupo_preparacion"] == grupo for o in elegibles))
+                    st.caption(descripcion)
+                    st.button("Ver órdenes →", key=f"prep_tarjeta_{grupo}", on_click=elegir, args=(grupo,), width="stretch")
+    busqueda_rapida = st.text_input("Buscar por código de orden o cliente", key="preparacion_busqueda_rapida_catalogo").strip()
+    vista = st.radio("Estado del catálogo", opciones, horizontal=True, key=clave)
+    ordenes_vista = [o for o in elegibles if vista == "Todas" or o["grupo_preparacion"] == vista]
     ids_clientes = sorted({
         orden.get("cliente_id") for orden in ordenes_vista
         if orden.get("cliente_id") is not None
@@ -4099,122 +4353,11 @@ def render(
         "Observaciones", "Permiso", "Motivo catálogo", "Grupo"
     ])
 
-    if buscar_codigo.strip():
-        df = df[
-            df["Código"].astype(str).str.contains(
-                buscar_codigo.strip(), case=False, na=False, regex=False
-            )
-        ]
-    if buscar_cliente.strip():
-        df = df[
-            df["Cliente"].astype(str).str.contains(
-                buscar_cliente.strip(), case=False, na=False, regex=False
-            )
-        ]
-
-    # Buscador adicional bajo los indicadores. Se combina con los dos
-    # buscadores originales y encuentra código O cliente (texto literal).
-    clave_busqueda_rapida = "preparacion_busqueda_rapida_catalogo"
-    busqueda_rapida = str(
-        st.session_state.get(clave_busqueda_rapida, "") or ""
-    ).strip()
     if busqueda_rapida:
-        coincide_codigo = df["Código"].astype(str).str.contains(
-            busqueda_rapida, case=False, na=False, regex=False
-        )
-        coincide_cliente = df["Cliente"].astype(str).str.contains(
-            busqueda_rapida, case=False, na=False, regex=False
-        )
-        df = df[coincide_codigo | coincide_cliente]
-
+        df = df[df["Código"].astype(str).str.contains(busqueda_rapida, case=False, na=False, regex=False)
+                | df["Cliente"].astype(str).str.contains(busqueda_rapida, case=False, na=False, regex=False)]
     df = df.reset_index(drop=True)
-
-    # Los indicadores se calculan sobre todas las órdenes autorizadas,
-    # independientemente de la búsqueda y del filtro visual de envío.
-    enviadas = None
-    pendientes_envio = None
-    codigos_enviados = set()
-    if not ordenes_vista:
-        enviadas = 0
-        pendientes_envio = 0
-    else:
-        try:
-            codigos_enviados = consultar_codigos_enviados_catalogo()
-            enviadas = sum(
-                str(orden.get("codigo_orden") or "").strip().casefold()
-                in codigos_enviados
-                for orden in ordenes_vista
-            )
-            pendientes_envio = len(ordenes_vista) - enviadas
-        except Exception:
-            # No mostrar un cero falso si Supabase no permite la consulta.
-            pass
-
-    # Este filtro SOLO cambia las filas visibles de la bandeja.
-    # No modifica permisos, diseños, registros ni el proceso de envío.
-    clave_filtro_envio = "preparacion_filtro_envio_catalogo"
-    if enviadas is None and st.session_state.get(clave_filtro_envio) != "Todas":
-        # Si falla la lectura del catálogo, no se adivina qué está enviado.
-        st.session_state[clave_filtro_envio] = "Todas"
-
-    filtro_envio = st.session_state.get(clave_filtro_envio, "Todas")
-    if enviadas is not None and filtro_envio in ("Pendientes", "Enviadas"):
-        es_enviada = (
-            df["Código"].astype(str).str.strip().str.casefold()
-            .isin(codigos_enviados)
-        )
-        df = df[es_enviada if filtro_envio == "Enviadas" else ~es_enviada]
-        df = df.reset_index(drop=True)
-
-    col_res1, col_res2, col_res3, col_res4 = st.columns(4, gap="small")
-    with col_res1:
-        with st.container(border=True):
-            st.metric("Autorizadas", len(ordenes_vista))
-    with col_res2:
-        with st.container(border=True):
-            st.metric("Ya enviadas", enviadas if enviadas is not None else "—")
-    with col_res3:
-        with st.container(border=True):
-            st.metric(
-                "Pendientes", pendientes_envio if pendientes_envio is not None else "—"
-            )
-    with col_res4:
-        with st.container(border=True):
-            st.metric("Resultados mostrados", len(df))
-
-    # Buscar sin quitar los dos campos originales que aparecen arriba.
-    st.text_input(
-        "Buscar órdenes",
-        placeholder="Buscar por código o cliente...",
-        key=clave_busqueda_rapida,
-    )
-
-    # Debajo del buscador rápido, filtrar por estado de envío.
-    opciones_envio = ["Todas", "Pendientes", "Enviadas"]
-    if hasattr(st, "segmented_control"):
-        st.segmented_control(
-            "Filtrar por estado de envío",
-            options=opciones_envio,
-            default="Todas",
-            key=clave_filtro_envio,
-            disabled=enviadas is None,
-        )
-    else:
-        # Compatibilidad con versiones anteriores de Streamlit.
-        st.radio(
-            "Filtrar por estado de envío",
-            options=opciones_envio,
-            index=0,
-            horizontal=True,
-            key=clave_filtro_envio,
-            disabled=enviadas is None,
-        )
-
-    if enviadas is None:
-        st.caption(
-            "No se pudieron consultar los diseños guardados en Supabase; "
-            "los indicadores y filtros de envío no están disponibles por ahora."
-        )
+    st.caption(f"Mostrando: {vista} · {len(df)} órdenes")
 
     # Evitamos que una orden guardada en sesión siga seleccionada al
     # cambiar el filtro, incluso si el operador no escribió una búsqueda.
@@ -4234,13 +4377,9 @@ def render(
 
     # La clave depende del filtro y de la búsqueda: no reutiliza un índice
     # de fila de otro conjunto de resultados.
-    clave_tabla = (
-        f"preparacion_tabla_{opciones.index(vista)}_{filtro_envio}_"
-        f"{buscar_codigo.strip().lower()}_{buscar_cliente.strip().lower()}_"
-        f"{busqueda_rapida.casefold()}"
-    )
+    clave_tabla = f"preparacion_tabla_v3_{vista}_{busqueda_rapida.casefold()}_{tuple(df['ID'].astype(str))}"
     evento = st.dataframe(
-        df[["Código", "Cliente", "Estado", "Fecha"]],
+        df[["Código", "Cliente", "Estado", "Grupo", "Fecha"]].rename(columns={"Estado": "Producción", "Grupo": "Catálogo"}),
         width="stretch",
         hide_index=True,
         on_select="rerun",
@@ -4288,45 +4427,49 @@ def render(
         )
     )
 
+    artes_referencia = []
     with col_arte:
-
-        arte_url = (
-            orden_actual.get(
-                "Arte"
-            )
-        )
-
-        st.markdown(
-            "### 🎨 Arte cargado"
-        )
-
-        if arte_url:
-
-            try:
-
-                st.image(
-                    arte_url,
-                    width="stretch",
-                )
-
-            except Exception:
-
-                st.warning(
-                    "⚠️ El arte existe, "
-                    "pero no se pudo mostrar "
-                    "la vista previa."
-                )
-
-                st.write(
-                    arte_url
-                )
-
+        if orden_actual.get("Grupo") == "Listas":
+            artes_referencia = seleccionar_artes_referencia(supabase, orden_actual)
         else:
 
-            st.warning(
-                "No se encontró "
-                "la URL del arte."
+            arte_url = (
+                orden_actual.get(
+                    "Arte"
+                )
             )
+
+            st.markdown(
+                "### 🎨 Arte cargado"
+            )
+
+            if arte_url:
+
+                try:
+
+                    st.image(
+                        arte_url,
+                        width="stretch",
+                    )
+
+                except Exception:
+
+                    st.warning(
+                        "⚠️ El arte existe, "
+                        "pero no se pudo mostrar "
+                        "la vista previa."
+                    )
+
+                    st.write(
+                        arte_url
+                    )
+
+            else:
+
+                st.warning(
+                    "No se encontró "
+                    "la URL del arte."
+                )
 
     with col_info:
 
@@ -4390,26 +4533,17 @@ def render(
                 observaciones
             )
 
-    # El archivo original no validaba permisos antes de crear mockups.
-    # En esta primera revisión solo LEEMOS permisos; no escribimos nada.
-    if orden_actual.get("Grupo") != "✅ Autorizadas con arte":
-        if orden_actual.get("Grupo") == "⏳ Pendientes con arte":
-            st.warning(
-                "⏳ Esta orden tiene arte, pero aún requiere autorización "
-                "comercial en Producción antes de prepararla."
-            )
-        elif orden_actual.get("Grupo") == "🖼️ Sin arte principal":
-            st.warning(
-                "🖼️ Esta orden no tiene un arte principal registrado. "
-                "Revisa los archivos de Producción."
-            )
-        elif orden_actual.get("Grupo") == "🔒 Excluidas":
-            st.error(
-                "🔒 Esta orden está excluida del catálogo. "
-                f"Motivo: {orden_actual.get('Motivo catálogo') or 'Sin especificar'}."
-            )
-        else:
-            st.error("🚫 Esta orden está anulada o cancelada.")
+    if orden_actual.get("Grupo") != "Listas":
+        mensajes = {
+            "Falta arte": "Esta orden necesita un arte principal en Producción.",
+            "Borradores": "El diseño ya está en borrador. Revísalo en Catálogo de Diseños.",
+            "Publicadas": "El diseño ya está publicado en el catálogo.",
+            "Otros estados": "Esta orden ya tiene un diseño registrado. Revísalo en Catálogo de Diseños.",
+        }
+        st.info(mensajes.get(orden_actual.get("Grupo"), "Esta orden no está lista para preparar."))
+        return
+
+    if not artes_referencia:
         mostrar_estado_proceso()
         return
 
@@ -4423,7 +4557,8 @@ def render(
         paso2_completo,
         datos_mockups,
     ) = mostrar_paso_2(
-        orden_actual
+        orden_actual,
+        artes_referencia=artes_referencia,
     )
 
     paso3_completo = False
