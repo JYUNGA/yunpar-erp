@@ -1442,7 +1442,7 @@ def mostrar_estado_proceso(
 # APOYO PARA GENERACIÓN AUTOMÁTICA DE MOCKUPS
 # =========================================================
 
-MODELO_IMAGEN_CATALOGO = "gemini-nano-banana-2.1"
+MODELO_IMAGEN_CATALOGO = "gemini-3.1-flash-image"
 
 
 def descargar_imagen_desde_url(url):
